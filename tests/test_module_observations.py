@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 from ruview_home_assistant import module_observations as modules
 from ruview_home_assistant.bridge import Bridge, module_discovery
+from ruview_home_assistant.config import Config
 
 
 class ModuleObservationsTests(unittest.TestCase):
@@ -147,6 +148,7 @@ class ModuleObservationsTests(unittest.TestCase):
 
     def publication_bridge(self):
         bridge = Bridge.__new__(Bridge)
+        bridge.config = Config()
         bridge.module_url = "http://worker.invalid"
         bridge.module_lock = threading.Lock()
         bridge.module_snapshot = (self.decoded(), 100)
@@ -302,9 +304,9 @@ class ModuleObservationsTests(unittest.TestCase):
         clock = [100.0]
         original_loads, original_decode = json.loads, modules.decode
 
-        def slow_loads(value):
+        def slow_loads(value, **kwargs):
             clock[0] += 0.6
-            return original_loads(value)
+            return original_loads(value, **kwargs)
 
         def slow_decode(value, received_wall_ns):
             clock[0] += 1.351
@@ -425,7 +427,7 @@ class ModuleObservationsTests(unittest.TestCase):
         original_core = copy.deepcopy(self.core)
         ordinary_calls = []
 
-        def ordinary(current):
+        def ordinary(current, **kwargs):
             ordinary_calls.append(copy.deepcopy(current))
             self.assertEqual(bridge.client.publish.call_count, 2)
             clock[0] += 1.7

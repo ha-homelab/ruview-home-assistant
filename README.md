@@ -1,8 +1,14 @@
 # RuView Home Assistant
 
-**Public beta · 0.1.0b1 · Experimental observations, not validated occupancy detection.**
+[![RC fuzzing](https://img.shields.io/badge/fuzzing-RC_only-0a9f8f)](docs/fuzzing.md)
+
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/15577/badge)](https://www.bestpractices.dev/projects/15577)
+
+**Experimental observations, not validated occupancy detection.**
 
 A small Python bridge from an existing RuView collector to Home Assistant MQTT discovery. It publishes fresh per-node presence, motion, classification and RSSI observations, with optional edge flags and server-module diagnostics. It never infers room occupancy from aggregate counts or default coordinates.
+
+Select a tag from [Releases](https://github.com/ha-homelab/ruview-home-assistant/releases): `-beta.N` identifies a beta, `-rc.N` a release candidate, and a tag without a prerelease suffix a stable software release. Verify the release's [signed asset inventory](docs/release-signatures.md) for that tag before installation. Stable software does not establish validated occupancy detection or sensing accuracy.
 
 ![Synthetic replay showing freshness and placement gates](docs/replay-demo.png)
 
@@ -48,10 +54,11 @@ Unverified classifications and possible-fall flags are unsuitable for emergency 
 ## Documentation
 
 - [Configuration and placement](docs/configuration.md)
+- [Deployment, upgrades, reconnects and cleanup](docs/operations.md)
 - [Payload contract v1](docs/payload-contract-v1.md)
 - [Python API and migration](docs/python-api.md)
 - [Troubleshooting](docs/troubleshooting.md)
-- [Beta scope and evaluation](docs/beta.md)
+- [Scope and limitations](docs/beta.md)
 - [Contributing](CONTRIBUTING.md), [security reporting](SECURITY.md), [changelog](CHANGELOG.md)
 
 ## Develop and package
@@ -63,3 +70,5 @@ python3 scripts/build_release.py
 ```
 
 Checks are offline and synthetic. The release builder creates a source ZIP, installable source distribution, wheel and SHA-256 checksum file in `dist/`. Dependencies and build tools may be downloaded during packaging. No publishing occurs. See [dependency notices](THIRD_PARTY_NOTICES.md) for licenses; project-owned code is MIT licensed.
+
+For encrypted deployments see the [strict transport profile](docs/strict-tls.md).

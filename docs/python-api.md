@@ -18,7 +18,7 @@ config = Config(
 # bridge = Bridge(mqtt_client, config)
 ```
 
-Stable beta entry points retain positional compatibility:
+The following entry points retain positional compatibility:
 
 - `observations(health, latest, fleet, now, fleet_elapsed_ms=0, latest_elapsed_ms=0)` returns a per-node mapping; it never performs I/O.
 - `node_placements(raw_json)`, `EdgeFalls.ingest(message, now)`, `EdgeFalls.observations(fresh_nodes, now)` and `EdgeFalls.clear()` retain their signatures.
@@ -27,6 +27,19 @@ Stable beta entry points retain positional compatibility:
 - `decode(snapshot, received_wall_ns)`, `current(decoded, elapsed_ms, core_observations)` and `decode_http_body(raw, content_encoding, max_bytes)` retain their signatures.
 
 Thin application wrappers can import these functions/classes directly and invoke `bridge.main()` for a command-line process. Avoid wildcard exports and editing package globals: configure each `Bridge` independently. Patch tests at the implementation path, for example `ruview_home_assistant.bridge.time.monotonic`, rather than at a re-exporting wrapper.
+
+`Bridge.update(current, observed_at=None)` additionally accepts the monotonic time
+at which the input ages were evaluated. `update_observations` forwards its original
+anchor through module and discovery work. Each node is checked again before
+payload publication and before its availability decision; stale data makes both
+its primary and edge-fall availability offline. Edge age is independently checked
+before publishing its online availability.
+Direct callers that cache a mapping must pass its original monotonic anchor.
+Primary attributes include additive `snapshot_age_ms` alongside CSI and inference
+ages. This accounts for processing before publication; it does not establish a
+bound on downstream broker or subscriber delivery time. Offline replay supplies
+the optional keyword-only `clock` callable; runtime callers should retain the
+default monotonic clock.
 
 ## Moving an existing installation
 
