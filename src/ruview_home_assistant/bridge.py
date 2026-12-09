@@ -13,10 +13,12 @@ import signal
 import threading
 import time
 import urllib.request
+from contextlib import nullcontext
 
 from . import module_observations
 from .config import Config
-from .ruview_http import decode_http_body
+from .ruview_http import decode_http_body, strict_json
+from .tls import client_context
 
 PREFIX = "ruview/home"
 MAX_AGE_MS = 10000
@@ -33,6 +35,13 @@ FALL_HOLD_SECONDS = 10
 MODULE_POLL_SECONDS = 0.5
 PRIMARY_POLL_SECONDS = 2.0
 PLACEMENT_ENTITIES = {"presence", "motion", "fall_detected"}
+UNKNOWN_PLACEMENT = {
+    "placement_valid": False,
+    "measurement_location": "unknown",
+    "configured_room": None,
+    "room_id": None,
+    "room_coverage_validation": "unverified",
+}
 
 
 class RejectRedirects(urllib.request.HTTPRedirectHandler):
@@ -44,21 +53,31 @@ class RejectRedirects(urllib.request.HTTPRedirectHandler):
 
 def node_placements(raw):
     """Fail closed for missing/unverified placement; preserve raw diagnostics."""
-    config = json.loads(raw)
+    config = strict_json(raw)
     if not isinstance(config, dict):
         raise ValueError("Node placements must be an object")
     result = {}
     for key, value in config.items():
         node_id = int(key)
-        if not 1 <= node_id <= 255 or not isinstance(value, dict):
+        if (
+            str(node_id) != key
+            or not 1 <= node_id <= 255
+            or not isinstance(value, dict)
+        ):
             raise ValueError("Invalid node placement")
         valid = value.get("valid")
         location = value.get("measurement_location")
         room = value.get("configured_room")
-        if type(valid) is not bool or not isinstance(location, str) or not location:
+        if (
+            type(valid) is not bool
+            or not isinstance(location, str)
+            or not location.strip()
+        ):
             raise ValueError("Placement needs explicit validity and location")
-        if valid and (not isinstance(room, str) or not room):
+        if valid and (not isinstance(room, str) or not room.strip()):
             raise ValueError("Valid placement needs a configured room")
+        if room is not None and (not isinstance(room, str) or not room.strip()):
+            raise ValueError("Configured room must be a nonempty string")
         result[node_id] = {
             "placement_valid": valid,
             "measurement_location": location,
@@ -118,11 +137,14 @@ class EdgeFalls:
 
 
 def finite_number(value):
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    try:
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        )
+    except OverflowError:
+        return False
 
 
 def fresh_age(value):
@@ -200,8 +222,26 @@ def observations(health, latest, fleet, now, fleet_elapsed_ms=0, latest_elapsed_
             "node_id": node_id,
             "csi_age_ms": csi_age,
             "inference_age_ms": inference_age,
+            "snapshot_age_ms": (now - timestamp) * 1000,
         }
     return result
+
+
+def aged_observation(state, elapsed_ms):
+    """Advance the original ages without renewing a cached primary observation."""
+    if not finite_number(elapsed_ms) or elapsed_ms < 0:
+        raise ValueError("Invalid observation age")
+    if state is None:
+        return None
+    ages = {
+        key: state.get(key)
+        for key in ("csi_age_ms", "inference_age_ms", "snapshot_age_ms")
+        if key != "snapshot_age_ms" or key in state
+    }
+    if not all(fresh_age(value) for value in ages.values()):
+        return None
+    ages = {key: value + elapsed_ms for key, value in ages.items()}
+    return {**state, **ages} if all(map(fresh_age, ages.values())) else None
 
 
 def discovery(
@@ -289,10 +329,13 @@ class Bridge:
     prefix = PREFIX
     discovery_prefix = "homeassistant"
     identifier_prefix = "ruview_home"
+    _publication_lock = nullcontext()
+    _connection_ready = None
 
     def __init__(self, client, config=None):
         self.config = Config.from_env() if config is None else config
         self.client = client
+        self._publication_lock = threading.Lock()
         self.prefix = self.config.topic_prefix
         self.discovery_prefix = self.config.discovery_prefix
         self.identifier_prefix = self.config.identifier_prefix
@@ -303,7 +346,11 @@ class Bridge:
         self.last_discovery = 0
         self.last_primary_update = None
         self.opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), RejectRedirects()
+            urllib.request.ProxyHandler({}),
+            RejectRedirects(),
+            urllib.request.HTTPSHandler(
+                context=client_context(strict=self.config.strict_tls)
+            ),
         )
         self.base = self.config.upstream_url.rstrip("/")
         self.token = self.config.api_token
@@ -319,7 +366,11 @@ class Bridge:
         if not self.module_url:
             return
         opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), RejectRedirects()
+            urllib.request.ProxyHandler({}),
+            RejectRedirects(),
+            urllib.request.HTTPSHandler(
+                context=client_context(strict=self.config.strict_tls)
+            ),
         )
         next_poll = time.monotonic()
         while not self.stopped.is_set():
@@ -339,7 +390,7 @@ class Bridge:
                 raw = decode_http_body(
                     raw, encoding, module_observations.MAX_RESPONSE_BYTES
                 )
-                decoded = module_observations.decode(json.loads(raw), received_wall_ns)
+                decoded = module_observations.decode(strict_json(raw), received_wall_ns)
                 snapshot = (decoded, received)
             except (
                 OSError,
@@ -409,16 +460,7 @@ class Bridge:
                             if key != "state"
                         },
                         "published_at_ns": str(published_at_ns),
-                        **self.placements.get(
-                            node_id,
-                            {
-                                "placement_valid": False,
-                                "measurement_location": "unknown",
-                                "configured_room": None,
-                                "room_id": None,
-                                "room_coverage_validation": "unverified",
-                            },
-                        ),
+                        **self.placements.get(node_id, UNKNOWN_PLACEMENT),
                     },
                 },
             )
@@ -428,17 +470,33 @@ class Bridge:
         url = self.config.websocket_url
         if not url:
             return
-        from websockets.sync.client import connect
+        from websockets.exceptions import InvalidStatus
+        from websockets.sync.client import ClientConnection, connect
+
+        class FixedEndpointConnection(ClientConnection):
+            def handshake(self, *args, **kwargs):
+                try:
+                    return super().handshake(*args, **kwargs)
+                except InvalidStatus as error:
+                    if 300 <= error.response.status_code < 400:
+                        raise ValueError(
+                            "WebSocket redirects are not allowed"
+                        ) from None
+                    raise
 
         while not self.stopped.is_set():
             try:
                 with connect(
                     url,
+                    ssl=client_context(strict=self.config.strict_tls)
+                    if url.startswith("wss:")
+                    else None,
                     additional_headers=self.auth_headers(),
                     open_timeout=5,
                     close_timeout=2,
                     max_size=2**20,
                     proxy=None,
+                    create_connection=FixedEndpointConnection,
                 ) as ws:
                     while not self.stopped.is_set():
                         try:
@@ -447,7 +505,7 @@ class Bridge:
                             continue
                         try:
                             self.edge_falls.ingest(
-                                json.loads(message), time.monotonic()
+                                strict_json(message), time.monotonic()
                             )
                         except (ValueError, TypeError):
                             continue
@@ -469,7 +527,7 @@ class Bridge:
         with self.opener.open(request, timeout=3) as response:
             raw = response.read(module_observations.MAX_RESPONSE_BYTES + 1)
             encoding = response.headers.get("Content-Encoding")
-        decoded = json.loads(
+        decoded = strict_json(
             decode_http_body(raw, encoding, module_observations.MAX_RESPONSE_BYTES)
         )
         if not isinstance(decoded, dict):
@@ -479,60 +537,69 @@ class Bridge:
     def publish(self, topic, payload, retain=False):
         if isinstance(payload, dict):
             payload = json.dumps(payload, allow_nan=False)
-        result = self.client.publish(topic, payload, qos=1, retain=retain)
-        if result.rc:
-            raise ConnectionError("MQTT publish was not accepted")
+        with self._publication_lock:
+            if self._connection_ready is not None and (
+                not self._connection_ready.is_set() or not self.client.is_connected()
+            ):
+                raise ConnectionError("MQTT connection is not ready for publication")
+            result = self.client.publish(topic, payload, qos=1, retain=retain)
+            if result.rc:
+                raise ConnectionError("MQTT publish was not accepted")
 
     def announce(self):
-        for node_id in self.known:
-            for key in (*ENTITIES, "fall_detected"):
-                topic, payload = discovery(
-                    node_id,
-                    key,
-                    prefix=self.prefix,
-                    discovery_prefix=self.discovery_prefix,
-                    identifier_prefix=self.identifier_prefix,
-                )
-                self.publish(topic, payload, retain=True)
-            if self.module_url:
-                topic, payload = module_discovery(
-                    node_id,
-                    prefix=self.prefix,
-                    discovery_prefix=self.discovery_prefix,
-                    identifier_prefix=self.identifier_prefix,
-                )
-                self.publish(topic, payload, retain=True)
-        self.last_discovery = time.monotonic()
+        # Consume the pending request before publishing so callbacks during
+        # publication can schedule a new announcement for the next poll.
         self.rediscover.clear()
+        try:
+            for node_id in self.known:
+                for key in (*ENTITIES, "fall_detected"):
+                    topic, payload = discovery(
+                        node_id,
+                        key,
+                        prefix=self.prefix,
+                        discovery_prefix=self.discovery_prefix,
+                        identifier_prefix=self.identifier_prefix,
+                    )
+                    self.publish(topic, payload, retain=True)
+                if self.module_url:
+                    topic, payload = module_discovery(
+                        node_id,
+                        prefix=self.prefix,
+                        discovery_prefix=self.discovery_prefix,
+                        identifier_prefix=self.identifier_prefix,
+                    )
+                    self.publish(topic, payload, retain=True)
+        except OSError:
+            self.rediscover.set()
+            raise
+        self.last_discovery = time.monotonic()
 
-    def update(self, current):
+    def update(self, current, observed_at=None, *, clock=None):
+        clock = time.monotonic if clock is None else clock
+        observed_at = clock() if observed_at is None else observed_at
         new = set(current) - self.known
         self.known.update(current)
-        if (
-            new
-            or self.rediscover.is_set()
-            or time.monotonic() - self.last_discovery > 60
-        ):
+        if new or self.rediscover.is_set() or clock() - self.last_discovery > 60:
             self.announce()
         self.publish(f"{self.prefix}/availability", "online", retain=True)
-        falls = self.edge_falls.observations(current, time.monotonic())
         for node_id in self.known:
             base = f"{self.prefix}/node{node_id}"
-            placement = self.placements.get(
-                node_id,
-                {
-                    "placement_valid": False,
-                    "measurement_location": "unknown",
-                    "configured_room": None,
-                    "room_id": None,
-                    "room_coverage_validation": "unverified",
-                },
-            )
+            placement = self.placements.get(node_id, UNKNOWN_PLACEMENT)
             self.publish(
                 f"{base}/placement/availability",
                 "online" if placement["placement_valid"] else "offline",
                 retain=True,
             )
+            # Discovery, module work, and earlier nodes may have consumed the
+            # remaining lifetime. Each node keeps the original sample anchor.
+            sampled_at = clock()
+            state = aged_observation(
+                current.get(node_id), (sampled_at - observed_at) * 1000
+            )
+            falls = self.edge_falls.observations(
+                () if state is None else (node_id,), sampled_at
+            )
+            fall_online = False
             if node_id in falls:
                 fall = falls[node_id]
                 self.publish(
@@ -545,19 +612,53 @@ class Bridge:
                         **placement,
                     },
                 )
-                self.publish(f"{base}/fall/availability", "online", retain=True)
+                fall_published_at = clock()
+                core_fresh = aged_observation(
+                    current.get(node_id), (fall_published_at - observed_at) * 1000
+                )
+                fall_fresh = self.edge_falls.observations(
+                    () if core_fresh is None else (node_id,), fall_published_at
+                )
+                fall_online = node_id in fall_fresh
+                self.publish(
+                    f"{base}/fall/availability",
+                    "online" if fall_online else "offline",
+                    retain=True,
+                )
             else:
                 self.publish(f"{base}/fall/availability", "offline", retain=True)
-            if node_id not in current:
+            # An edge publication can also take time. Recheck before sending
+            # primary state, including removing any just-published fall lease.
+            state = aged_observation(
+                current.get(node_id), (clock() - observed_at) * 1000
+            )
+            if state is None:
+                if fall_online:
+                    self.publish(f"{base}/fall/availability", "offline", retain=True)
                 self.publish(f"{base}/availability", "offline", retain=True)
                 continue
-            state = current[node_id]
             self.publish(f"{base}/state", {k: state[k] for k in ENTITIES})
             self.publish(
                 f"{base}/attributes",
                 {**{k: v for k, v in state.items() if k not in ENTITIES}, **placement},
             )
-            self.publish(f"{base}/availability", "online", retain=True)
+            # Primary payload work may outlive the independent edge lease even
+            # while CSI and inference remain fresh.
+            if fall_online and node_id not in self.edge_falls.observations(
+                (node_id,), clock()
+            ):
+                self.publish(f"{base}/fall/availability", "offline", retain=True)
+                fall_online = False
+            state = aged_observation(
+                current.get(node_id), (clock() - observed_at) * 1000
+            )
+            if state is None and fall_online:
+                self.publish(f"{base}/fall/availability", "offline", retain=True)
+            self.publish(
+                f"{base}/availability",
+                "online" if state is not None else "offline",
+                retain=True,
+            )
 
     def update_observations(self, current, observed_at=None):
         # Publish the short module lease before ordinary discovery/state work.
@@ -571,7 +672,7 @@ class Bridge:
             self.last_primary_update is None
             or now - self.last_primary_update >= PRIMARY_POLL_SECONDS
         ):
-            self.update(current)
+            self.update(current, observed_at=core_observed_at)
             self.last_primary_update = now
 
     def run(self):
@@ -616,7 +717,17 @@ class Bridge:
                 # Never log credentials, request headers, or live payloads.
                 logging.warning("Observation unavailable (%s)", type(error).__name__)
                 if self.client.is_connected():
-                    self.publish(f"{self.prefix}/availability", "offline", retain=True)
+                    try:
+                        self.publish(
+                            f"{self.prefix}/availability", "offline", retain=True
+                        )
+                    except OSError as publish_error:
+                        # A disconnect or full queue can race is_connected().
+                        # Keep polling so paho can reconnect and rediscover.
+                        logging.warning(
+                            "MQTT availability unavailable (%s)",
+                            type(publish_error).__name__,
+                        )
             # Reserve lease headroom without adding request time to every period.
             next_poll = self.wait_for_poll(next_poll, period)
 
@@ -626,9 +737,7 @@ def configure_mqtt(client, config):
     if config.mqtt_username:
         client.username_pw_set(config.mqtt_username, config.mqtt_password or None)
     if config.mqtt_tls:
-        import ssl
-
-        context = ssl.create_default_context(cafile=config.mqtt_ca_certs)
+        context = client_context(strict=config.strict_tls, cafile=config.mqtt_ca_certs)
         if config.mqtt_certfile:
             context.load_cert_chain(config.mqtt_certfile, config.mqtt_keyfile)
         client.tls_set_context(context)
@@ -659,15 +768,30 @@ def main(argv=None):
     client.max_queued_messages_set(100)
     client.reconnect_delay_set(1, 30)
     bridge = Bridge(client, config)
+    bridge._connection_ready = threading.Event()
 
     def connected(_client, _userdata, _flags, reason_code, _properties):
         if reason_code.is_failure:
+            bridge._connection_ready.clear()
             logging.error("MQTT authentication/connect rejected")
             return
+        # Paho calls this before replaying unacknowledged QoS messages. Their
+        # observation leases may have expired; rebuild discovery and fresh state.
+        with bridge._publication_lock:
+            _client.drop_out_messages()
+            bridge.rediscover.set()
+            bridge._connection_ready.set()
         logging.info("MQTT connected")
-        bridge.rediscover.set()
         client.subscribe(f"{config.discovery_prefix}/status", qos=1)
 
+    def connecting(_client, _userdata):
+        # Finish any publication that passed the old gate before Paho opens a
+        # new socket. Otherwise it could enter the new connection's inflight set.
+        with bridge._publication_lock:
+            bridge._connection_ready.clear()
+
+    client.on_pre_connect = connecting
+    client.on_disconnect = lambda *_: bridge._connection_ready.clear()
     client.on_connect = connected
     client.on_message = lambda *_: bridge.rediscover.set()
     for sig in (signal.SIGTERM, signal.SIGINT):
