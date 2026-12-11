@@ -46,7 +46,7 @@ jobs:
         run: python3 scripts/stage_release_assets.py --target distribution --pattern 'dist/*.zip' --pattern 'dist/*.whl' --pattern 'dist/*.tar.gz'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-assets-distribution
+          name: release-assets-distribution-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: release-assets/distribution/*
           if-no-files-found: error
           retention-days: 30
