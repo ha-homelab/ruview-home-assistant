@@ -91,5 +91,8 @@
       "security.yml",
       "documentation.yml"
     ]
+  },
+  "release_concurrency": {
+    "queue": "single"
   }
 }
