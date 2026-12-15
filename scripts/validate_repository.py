@@ -33,7 +33,9 @@ def validate():
             ast.literal_eval(node.value)
             for node in tree.body
             if isinstance(node, ast.Assign)
-            and any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets)
+            and any(
+                isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets
+            )
         )
         assert code_version == version, "package version mismatch"
     for file in (ROOT / "schemas").glob("*.json"):
