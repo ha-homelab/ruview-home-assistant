@@ -448,7 +448,7 @@ wheels = [
 
 [[package]]
 name = "ruview-home-assistant"
-version = "0.1.5"
+version = "0.0.0+state"
 source = { editable = "." }
 dependencies = [
     { name = "paho-mqtt" },
